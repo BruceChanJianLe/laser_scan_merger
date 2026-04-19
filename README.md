@@ -25,7 +25,7 @@
 | `inf_epsilon` | `double` | `1.0` | Epsilon value for handling infinite range readings. Used to determine when a range should be considered infinite. [m] |
 | `use_inf` | `bool` | `true` | Enable reporting of infinite ranges as `+inf` instead of `range_max + inf_epsilon`. |
 | `scan_time` | `double` | `1.0 / 30.0` | Expected time between scan rays in seconds. Used for time-based interpolation and synchronization. [s] |
-| `min_height` | `double` | `std::numeric_limits<double>::min()` | Minimum height from `merged_frame_id` in which a point is considered. [m] | 
+| `min_height` | `double` | `std::numeric_limits<double>::min()` | Minimum height from `merged_frame_id` in which a point is considered. [m] |
 | `max_height` | `double` | `std::numeric_limits<double>::max()` | Maximum height from `merged_frame_id` in which a point is considered. [m] |
 | `tolerance` | `double` | `0.01` | TF lookup tolerance for transform timing. |
 
@@ -64,4 +64,12 @@ cp example/param.yaml your_robot_config/param.yaml
 3. Launch your own robot config
 ```bash
 ros2 launch laser_scan_merger start.launch.py robotname:=your_robot_config
+```
+## Code Formatting
+
+This project uses [clang-format](https://clang.llvm.org/docs/ClangFormat.html) for code style.
+To format all C++ files:
+
+```bash
+find . -name "*.cpp" -o -name "*.hpp" | xargs clang-format -i
 ```
