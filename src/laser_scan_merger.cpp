@@ -1,54 +1,102 @@
+// Copyright 2025 Bruce Chan Jian Le
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 /**
- * Copyright 2025 Bruce Chan Jian Le
- *
- * Licensed under the Apache License, Version 2.0 (the "License");
- * you may not use this file except in compliance with the License.
- * You may obtain a copy of the License at
- *
- *     http://www.apache.org/licenses/LICENSE-2.0
- *
- * Unless required by applicable law or agreed to in writing, software
- * distributed under the License is distributed on an "AS IS" BASIS,
- * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
- * See the License for the specific language governing permissions and
- * limitations under the License.
- *
  * @file laser_scan_merger.cpp
  * @author Bruce Chan Jian Le (jianle001@e.ntu.edu.sg)
- * @brief Laser scan merger (up to 9 laser scan)
+ * @brief Laser scan merger (up to 9 laser scans)
  * @version 1.0.0
  * @date 2025-05-29
  *
  */
 #include "laser_scan_merger/laser_scan_merger.hpp"
 
+#include <pcl_conversions/pcl_conversions.h>
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <type_traits>
+
+#include "message_filters/sync_policies/approximate_time.hpp"
+#include "message_filters/synchronizer.hpp"
 #include "rclcpp_components/register_node_macro.hpp"
-RCLCPP_COMPONENTS_REGISTER_NODE(util::LaserScanMerger)
+#include "tf2/exceptions.hpp"
+#include "tf2_sensor_msgs/tf2_sensor_msgs.hpp"
 
 namespace util {
+namespace {
+using ScanPtrT = LaserScanMerger::laserScanCBMsgPtrT;
+
+/// @brief Maps every index of a parameter pack to the same type T
+template <std::size_t, typename T>
+using IndexedT = T;
+
+/// @brief Collect a synchronized scan
+void collectScan(std::vector<ScanPtrT>& scans, const ScanPtrT& scan) {
+  scans.push_back(scan);
+}
+
+/// @brief Skip the message_filters::NullType padding that Humble and Jazzy
+/// pass for unused synchronizer slots (Kilted and newer pass only real scans)
+template <typename NullPtrT>
+void collectScan(std::vector<ScanPtrT>&, const NullPtrT&) {}
+
+/// @brief Create a message_filters subscriber with the QoS overload when the
+/// distro provides it (Kilted and newer), else with the rmw profile overload
+/// (Humble and Jazzy). Lyrical removed the rmw profile overload.
+template <typename SubscriberT, typename NodeT>
+std::shared_ptr<SubscriberT> makeSubscriber(NodeT* node,
+                                            const std::string& topic,
+                                            const rclcpp::QoS& qos) {
+  if constexpr (std::is_constructible_v<SubscriberT, NodeT*, const std::string&,
+                                        const rclcpp::QoS&>) {
+    return std::make_shared<SubscriberT>(node, topic, qos);
+  } else {
+    return std::make_shared<SubscriberT>(node, topic,
+                                         qos.get_rmw_qos_profile());
+  }
+}
+}  // namespace
+
 LaserScanMerger::LaserScanMerger(const rclcpp::NodeOptions& opts)
     : rclcpp::Node{"component_laser_scan_merger", opts},
-      buffer_{std::make_unique<tf2_ros::Buffer>(get_clock())},
-      tf_listener_{std::make_shared<tf2_ros::TransformListener>(*buffer_)},
       qos_prof_{5},
       debug_{false},
       first_callback_{true},
       moving_frames_{false},
       queue_size_{10} {
   // Load ROS params
-  loadROSParams();
+  if (!loadROSParams()) {
+    RCLCPP_ERROR_STREAM(get_logger(), get_name()
+                                          << ": invalid parameters, laser scan "
+                                             "merger is not started.");
+    return;
+  }
   // Start merger
   start();
 
   RCLCPP_INFO_STREAM(get_logger(), get_name()
-                                       << ": Started point cloud merger node.");
+                                       << ": Started laser scan merger node.");
 }
 
-void LaserScanMerger::loadROSParams() {
+bool LaserScanMerger::loadROSParams() {
   // Declare params
   declare_parameter("scan_topics", std::vector<std::string>{});
-  declare_parameter("scan_policies", std::vector<int_fast64_t>{});
-  declare_parameter("merged_frame_id", "");
+  declare_parameter("scan_policies", std::vector<int64_t>{});
+  declare_parameter("merged_frame_id", "base_link");
   declare_parameter("output_topic", "");
   declare_parameter("debug", false);
   declare_parameter("moving_frames", false);
@@ -61,7 +109,7 @@ void LaserScanMerger::loadROSParams() {
   declare_parameter("inf_epsilon", 1.0);
   declare_parameter("use_inf", true);
   declare_parameter("scan_time", 1.0 / 30.0);
-  declare_parameter("min_height", std::numeric_limits<double>::min());
+  declare_parameter("min_height", std::numeric_limits<double>::lowest());
   declare_parameter("max_height", std::numeric_limits<double>::max());
   declare_parameter("tolerance", 0.01);
 
@@ -88,9 +136,11 @@ void LaserScanMerger::loadROSParams() {
   if (debug_) {
     std::string topics;
     for (const auto& topic : scan_topics_) {
-      topics += topic + ", ";
+      if (!topics.empty()) {
+        topics += ", ";
+      }
+      topics += topic;
     }
-    topics.erase(topics.end() - 2, topics.end() - 1);
 
     RCLCPP_INFO_STREAM(get_logger(),
                        " (" << __func__ << ") Laser scan topics: " << topics);
@@ -111,16 +161,24 @@ void LaserScanMerger::loadROSParams() {
     output_topic_ = "merged_scan";
   }
 
-  if (scan_topics_.size() > 9) {
+  if (scan_topics_.size() > kMaxScans) {
     RCLCPP_ERROR_STREAM(
         get_logger(),
         " (" << __func__
              << ") currently only support merging up to 9 laser scans.");
-    return;
+    return false;
   } else if (scan_topics_.size() < 2) {
     RCLCPP_ERROR_STREAM(
         get_logger(), " (" << __func__ << ") input scan topic is less than 2.");
-    return;
+    return false;
+  }
+
+  if (!(ang_increment_ > 0.0) || !(ang_max_ > ang_min_)) {
+    RCLCPP_ERROR_STREAM(get_logger(),
+                        " (" << __func__
+                             << ") angle_increment must be positive and "
+                                "angle_max must be greater than angle_min.");
+    return false;
   }
 
   if (scan_policies_.size() < scan_topics_.size()) {
@@ -141,6 +199,7 @@ void LaserScanMerger::loadROSParams() {
   // Create indexes
   indexes_.resize(scan_topics_.size());
   std::iota(indexes_.begin(), indexes_.end(), 0);
+  return true;
 }
 
 void LaserScanMerger::unloadROSParams() {
@@ -175,20 +234,21 @@ void LaserScanMerger::laserScanMergerCB(
     return;
   }
 
-  sensor_msgs::msg::PointCloud2::SharedPtr cloud_sources[9];
+  sensor_msgs::msg::PointCloud2::SharedPtr cloud_sources[kMaxScans];
   merged_cloud_ = std::make_shared<pointCloudT>();
 
   if (first_callback_ || moving_frames_) {
     // Clean list for retry
     transforms_.clear();
+    const auto timeout = rclcpp::Duration::from_seconds(tolerance_);
     try {
       std::for_each(indexes_.begin(), indexes_.end(), [&, this](auto& index) {
-        if (buffer_->canTransform(
-                merged_frame_id_, msgs[index]->header.frame_id, rclcpp::Time(0),
-                rclcpp::Duration::from_nanoseconds(tolerance_))) {
+        if (buffer_->canTransform(merged_frame_id_,
+                                  msgs[index]->header.frame_id, rclcpp::Time(0),
+                                  timeout)) {
           transforms_.emplace_back(buffer_->lookupTransform(
               merged_frame_id_, msgs[index]->header.frame_id, rclcpp::Time(0),
-              rclcpp::Duration::from_nanoseconds(tolerance_)));
+              timeout));
         }
       });
     } catch (const tf2::TransformException& e) {
@@ -261,194 +321,84 @@ void LaserScanMerger::laserScanMergerCB(
   }
 
   // Iterate through pointcloud
-  std::for_each(
-      std::execution::par_unseq, merged_cloud_->points.begin(),
-      merged_cloud_->points.end(), [this, &scan_msg](const auto& point) {
-        if (std::isnan(point.x) || std::isnan(point.y) || std::isnan(point.z)) {
-          RCLCPP_DEBUG(get_logger(), "rejected for nan in point(%f, %f, %f)\n",
-                       point.x, point.y, point.z);
-          return;
-        }
+  for (const auto& point : merged_cloud_->points) {
+    if (std::isnan(point.x) || std::isnan(point.y) || std::isnan(point.z)) {
+      RCLCPP_DEBUG(get_logger(), "rejected for nan in point(%f, %f, %f)\n",
+                   point.x, point.y, point.z);
+      continue;
+    }
 
-        if (point.z > max_height_ || point.z < min_height_) {
-          RCLCPP_DEBUG(get_logger(),
-                       "rejected for height %f not in range (%f, %f)\n",
-                       point.z, min_height_, max_height_);
-          return;
-        }
+    if (point.z > max_height_ || point.z < min_height_) {
+      RCLCPP_DEBUG(get_logger(),
+                   "rejected for height %f not in range (%f, %f)\n", point.z,
+                   min_height_, max_height_);
+      continue;
+    }
 
-        double range = std::hypot(point.x, point.y);
-        if (range < range_min_) {
-          RCLCPP_DEBUG(get_logger(),
-                       "rejected for range %f below minimum value %f. Point: "
-                       "(%f, %f, %f)",
-                       range, range_min_, point.x, point.y, point.z);
-          return;
-        }
-        if (range > range_max_) {
-          RCLCPP_DEBUG(get_logger(),
-                       "rejected for range %f above maximum value %f. Point: "
-                       "(%f, %f, %f)",
-                       range, range_max_, point.x, point.y, point.z);
-          return;
-        }
+    double range = std::hypot(point.x, point.y);
+    if (range < range_min_) {
+      RCLCPP_DEBUG(get_logger(),
+                   "rejected for range %f below minimum value %f. Point: "
+                   "(%f, %f, %f)",
+                   range, range_min_, point.x, point.y, point.z);
+      continue;
+    }
+    if (range > range_max_) {
+      RCLCPP_DEBUG(get_logger(),
+                   "rejected for range %f above maximum value %f. Point: "
+                   "(%f, %f, %f)",
+                   range, range_max_, point.x, point.y, point.z);
+      continue;
+    }
 
-        double angle = std::atan2(point.y, point.x);
-        if (angle < scan_msg->angle_min || angle > scan_msg->angle_max) {
-          RCLCPP_DEBUG(get_logger(),
-                       "rejected for angle %f not in range (%f, %f)\n", angle,
-                       scan_msg->angle_min, scan_msg->angle_max);
-          return;
-        }
+    double angle = std::atan2(point.y, point.x);
+    if (angle < scan_msg->angle_min || angle > scan_msg->angle_max) {
+      RCLCPP_DEBUG(get_logger(),
+                   "rejected for angle %f not in range (%f, %f)\n", angle,
+                   scan_msg->angle_min, scan_msg->angle_max);
+      continue;
+    }
 
-        // overwrite range at laserscan ray if new range is smaller
-        int index = (angle - scan_msg->angle_min) / scan_msg->angle_increment;
-        if (range < scan_msg->ranges[index]) {
-          scan_msg->ranges[index] = range;
-        }
-      });
+    // overwrite range at laserscan ray if new range is smaller
+    const auto index = static_cast<std::size_t>((angle - scan_msg->angle_min) /
+                                                scan_msg->angle_increment);
+    if (index >= scan_msg->ranges.size()) {
+      // angle == angle_max lands one past the last ray when the field of view
+      // is an exact multiple of angle_increment
+      continue;
+    }
+    if (range < scan_msg->ranges[index]) {
+      scan_msg->ranges[index] = range;
+    }
+  }
 
   merged_pub_->publish(std::move(scan_msg));
 }
 
-template <typename... Args>
-void LaserScanMerger::laserScanMergerPrep(Args&&... args) {
-  laserScanMergerCB({std::forward<Args>(args)...});
-}
 // Initialize sync
-template <uint8_t N>
-void LaserScanMerger::initLaserSync() {}
+template <std::size_t... Is>
+void LaserScanMerger::initLaserSync(std::index_sequence<Is...>) {
+  using PolicyT = message_filters::sync_policies::ApproximateTime<
+      IndexedT<Is, laserScanMsgT>...>;
+  using SyncT = message_filters::Synchronizer<PolicyT>;
 
-template <>
-void LaserScanMerger::initLaserSync<2u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT2>>(
-      syncPolicyT2(queue_size_), *scan_subs_[0], *scan_subs_[1]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT2>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT2>([this](auto& cloud0, auto& cloud1, ...) {
-      laserScanMergerPrep(cloud0, cloud1);
-    });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<3u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT3>>(
-      syncPolicyT3(queue_size_), *scan_subs_[0], *scan_subs_[1],
-      *scan_subs_[2]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT3>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT3>(
-        [this](auto& cloud0, auto& cloud1, auto& cloud2, ...) {
-          laserScanMergerPrep(cloud0, cloud1, cloud2);
-        });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<4u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT4>>(
-      syncPolicyT4(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT4>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT4>(
-        [this](auto& cloud0, auto& cloud1, auto& cloud2, auto& cloud3, ...) {
-          laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3);
-        });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<5u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT5>>(
-      syncPolicyT5(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3], *scan_subs_[4]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT5>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT5>([this](auto& cloud0, auto& cloud1,
-                                        auto& cloud2, auto& cloud3,
-                                        auto& cloud4, ...) {
-      laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3, cloud4);
-    });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<6u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT6>>(
-      syncPolicyT6(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3], *scan_subs_[4], *scan_subs_[5]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT6>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT6>([this](auto& cloud0, auto& cloud1,
-                                        auto& cloud2, auto& cloud3,
-                                        auto& cloud4, auto& cloud5, ...) {
-      laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3, cloud4, cloud5);
-    });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<7u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT7>>(
-      syncPolicyT7(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3], *scan_subs_[4], *scan_subs_[5], *scan_subs_[6]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT7>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT7>(
-        [this](auto& cloud0, auto& cloud1, auto& cloud2, auto& cloud3,
-               auto& cloud4, auto& cloud5, auto& cloud6, ...) {
-          laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3, cloud4, cloud5,
-                              cloud6);
-        });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<8u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT8>>(
-      syncPolicyT8(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3], *scan_subs_[4], *scan_subs_[5], *scan_subs_[6],
-      *scan_subs_[7]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT8>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT8>(
-        [this](auto& cloud0, auto& cloud1, auto& cloud2, auto& cloud3,
-               auto& cloud4, auto& cloud5, auto& cloud6, auto& cloud7, ...) {
-          laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3, cloud4, cloud5,
-                              cloud6, cloud7);
-        });
-  }
-}
-
-template <>
-void LaserScanMerger::initLaserSync<9u>() {
-  scan_sync_ = std::make_unique<message_filters::Synchronizer<syncPolicyT9>>(
-      syncPolicyT9(queue_size_), *scan_subs_[0], *scan_subs_[1], *scan_subs_[2],
-      *scan_subs_[3], *scan_subs_[4], *scan_subs_[5], *scan_subs_[6],
-      *scan_subs_[7], *scan_subs_[8]);
-  if (auto v = std::get_if<
-          std::unique_ptr<message_filters::Synchronizer<syncPolicyT9>>>(
-          &scan_sync_)) {
-    (*v)->registerCallback<cbT9>(
-        [this](auto& cloud0, auto& cloud1, auto& cloud2, auto& cloud3,
-               auto& cloud4, auto& cloud5, auto& cloud6, auto& cloud7,
-               auto& cloud8) {
-          laserScanMergerPrep(cloud0, cloud1, cloud2, cloud3, cloud4, cloud5,
-                              cloud6, cloud7, cloud8);
-        });
-  }
+  auto sync = std::make_shared<SyncT>(PolicyT(queue_size_), *scan_subs_[Is]...);
+  // Humble and Jazzy invoke the callback with 9 arguments (unused slots are
+  // NullType), Kilted and newer with exactly one argument per scan.
+  sync->registerCallback([this](const auto&... msgs) {
+    std::vector<laserScanCBMsgPtrT> scans;
+    scans.reserve(sizeof...(msgs));
+    (collectScan(scans, msgs), ...);
+    laserScanMergerCB(scans);
+  });
+  scan_sync_ = std::move(sync);
 }
 
 void LaserScanMerger::start() {
+  // Only spin up the TF listener thread once the configuration is valid
+  buffer_ = std::make_unique<tf2_ros::Buffer>(get_clock());
+  tf_listener_ = std::make_shared<tf2_ros::TransformListener>(*buffer_);
+
   // Initialize merged laser scan
   merged_cloud_ = std::make_shared<pointCloudT>();
 
@@ -463,41 +413,46 @@ void LaserScanMerger::start() {
 
     // Create subscriber for each given scan topic
     scan_subs_.emplace_back(
-        std::make_shared<message_filters::Subscriber<laserScanMsgT>>(
-            this, scan_topics_[index], qos_prof_.get_rmw_qos_profile()));
+        makeSubscriber<message_filters::Subscriber<laserScanMsgT>>(
+            this, scan_topics_[index], qos_prof_));
   });
+
+  // Initialize merged publisher
+  merged_pub_ = create_publisher<sensor_msgs::msg::LaserScan>(output_topic_, 1);
+  // Prepare local transformation list
+  transforms_.reserve(scan_topics_.size());
 
   switch (scan_subs_.size()) {
     case 2:
-      initLaserSync<2u>();
+      initLaserSync(std::make_index_sequence<2>{});
       break;
 
     case 3:
-      initLaserSync<3u>();
+      initLaserSync(std::make_index_sequence<3>{});
       break;
 
     case 4:
-      initLaserSync<4u>();
+      initLaserSync(std::make_index_sequence<4>{});
       break;
 
     case 5:
-      initLaserSync<5u>();
+      initLaserSync(std::make_index_sequence<5>{});
       break;
 
     case 6:
-      initLaserSync<6u>();
+      initLaserSync(std::make_index_sequence<6>{});
       break;
 
     case 7:
-      initLaserSync<7u>();
+      initLaserSync(std::make_index_sequence<7>{});
       break;
 
     case 8:
-      initLaserSync<8u>();
+      initLaserSync(std::make_index_sequence<8>{});
       break;
 
     case 9:
-      initLaserSync<9u>();
+      initLaserSync(std::make_index_sequence<9>{});
       break;
 
     default:
@@ -505,10 +460,7 @@ void LaserScanMerger::start() {
                           "(" << __func__ << ") Failed to init scan sync.");
       return;
   }
-
-  // Initialize merged publisher
-  merged_pub_ = create_publisher<sensor_msgs::msg::LaserScan>(output_topic_, 1);
-  // Prepare local transformation list
-  transforms_.reserve(scan_topics_.size());
 }
 }  // namespace util
+
+RCLCPP_COMPONENTS_REGISTER_NODE(util::LaserScanMerger)

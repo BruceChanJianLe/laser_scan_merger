@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.ros_distro }}
+    runs-on: ubuntu-latest
+    container:
+      image: ros:${{ matrix.ros_distro }}-ros-base
+    strategy:
+      fail-fast: false
+      matrix:
+        ros_distro: [humble, jazzy, kilted, lyrical]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # No submodules: build and test exactly what bloom releases.
+      - uses: actions/checkout@v6
+        with:
+          path: src/laser_scan_merger
+
+      - name: Install dependencies
+        run: |
+          apt-get update
+          rosdep update --rosdistro "$ROS_DISTRO"
+          rosdep install --from-paths src --ignore-src -y --rosdistro "$ROS_DISTRO"
+
+      - name: Build
+        run: |
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          colcon build --event-handlers console_cohesion+ \
+            --cmake-args -DCMAKE_BUILD_TYPE=Release
+
+      - name: Check installed files
+        run: |
+          share=install/laser_scan_merger/share/laser_scan_merger
+          for dir in config launch rviz; do
+            test -d "$share/$dir" || { echo "missing $share/$dir"; exit 1; }
+          done
+          if [ -e "$share/test" ]; then
+            echo "test/ (demo rosbag) must not be installed"; exit 1
+          fi
+
+      - name: Test
+        run: |
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          colcon test --event-handlers console_cohesion+
+          colcon test-result --verbose
+
+  clang-format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Check formatting
+        run: |
+          pip install clang-format==18.1.8
+          git ls-files '*.cpp' '*.hpp' | xargs clang-format --dry-run --Werror

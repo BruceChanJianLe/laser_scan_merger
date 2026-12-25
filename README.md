@@ -1,5 +1,6 @@
 # A ROS2 Laser Scan Merger
 ![License](https://img.shields.io/badge/license-Apache%202.0-blue)
+[![CI](https://github.com/BruceChanJianLe/laser_scan_merger/actions/workflows/ci.yml/badge.svg)](https://github.com/BruceChanJianLe/laser_scan_merger/actions/workflows/ci.yml)
 
 > A multithreaded laser scan merger, aims to be blazingly fast.
 > This package merges up to 9 laser scans with approximate time filter.
@@ -25,20 +26,36 @@
 | `inf_epsilon` | `double` | `1.0` | Epsilon value for handling infinite range readings. Used to determine when a range should be considered infinite. [m] |
 | `use_inf` | `bool` | `true` | Enable reporting of infinite ranges as `+inf` instead of `range_max + inf_epsilon`. |
 | `scan_time` | `double` | `1.0 / 30.0` | Expected time between scan rays in seconds. Used for time-based interpolation and synchronization. [s] |
-| `min_height` | `double` | `std::numeric_limits<double>::min()` | Minimum height from `merged_frame_id` in which a point is considered. [m] |
+| `min_height` | `double` | `std::numeric_limits<double>::lowest()` | Minimum height from `merged_frame_id` in which a point is considered. [m] |
 | `max_height` | `double` | `std::numeric_limits<double>::max()` | Maximum height from `merged_frame_id` in which a point is considered. [m] |
-| `tolerance` | `double` | `0.01` | TF lookup tolerance for transform timing. |
+| `tolerance` | `double` | `0.01` | Timeout for each TF lookup of a scan frame into `merged_frame_id`. [s] |
 
-## Build
+## Supported ROS 2 distributions
 
-1. Create workspace
+The `master` branch builds and is tested on ROS 2 Humble, Jazzy, Kilted and Lyrical.
+
+## Install
+
+### From binaries
+
+Once the package is released into a distribution, install it with apt:
+
 ```bash
-mkdir ls_ws/src -p
+sudo apt install ros-$ROS_DISTRO-laser-scan-merger
+```
+
+### From source
+
+1. Create a workspace and clone the package
+```bash
+mkdir -p ls_ws/src
 cd ls_ws/src
 git clone https://github.com/BruceChanJianLe/laser_scan_merger.git --recurse-submodules
 ```
 
-2. Install dependencies
+`--recurse-submodules` also fetches the demo rosbag into `test/demo_scan_rosbag`. It is only needed for the demo.
+
+2. Install dependencies and build
 ```bash
 cd ls_ws
 rosdep install --from-paths src --ignore-src -r -y
@@ -49,8 +66,11 @@ source install/setup.bash
 ## Usage
 
 1. Run demo
+
+The demo plays the rosbag from the [demo_scan_rosbag](https://github.com/BruceChanJianLe/demo_scan_rosbag) submodule and shows the merged scan in RViz, so it also needs `rviz2` and `ros2bag` (both included in `ros-$ROS_DISTRO-desktop`).
+
 ```bash
-ros2 launch laser_scan_merger start_demo.launch.py
+ros2 launch laser_scan_merger start_demo.launch.py bag:=src/laser_scan_merger/test/demo_scan_rosbag/demo_scan
 ```
 
 2. Use your own robot config file
@@ -65,11 +85,17 @@ cp example/param.yaml your_robot_config/param.yaml
 ```bash
 ros2 launch laser_scan_merger start.launch.py robotname:=your_robot_config
 ```
+
+With a binary install, point the launch file at a parameter file anywhere on disk instead:
+```bash
+ros2 launch laser_scan_merger start.launch.py params_file:=/path/to/param.yaml
+```
+
 ## Code Formatting
 
 This project uses [clang-format](https://clang.llvm.org/docs/ClangFormat.html) for code style.
-To format all C++ files:
+CI checks formatting with clang-format 18. To format all C++ files:
 
 ```bash
-find . -name "*.cpp" -o -name "*.hpp" | xargs clang-format -i
+git ls-files '*.cpp' '*.hpp' | xargs clang-format -i
 ```

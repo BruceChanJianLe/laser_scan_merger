@@ -24,35 +24,21 @@ ament_auto_find_build_dependencies()
 
 # build
 set(COMPONENT_NAME component_${PROJECT_NAME})
-ament_auto_add_library(${COMPONENT_NAME} SHARED ./src/laser_scan_merger.cpp)
-target_include_directories(${COMPONENT_NAME} PUBLIC include)
+ament_auto_add_library(${COMPONENT_NAME} SHARED src/laser_scan_merger.cpp)
 rclcpp_components_register_nodes(${COMPONENT_NAME} "util::LaserScanMerger")
-
-# install
-install(TARGETS ${COMPONENT_NAME}
-  ARCHIVE DESTINATION lib
-  LIBRARY DESTINATION lib
-  RUNTIME DESTINATION bin
-)
-
-install(DIRECTORY launch config rviz test
-  DESTINATION share/${PROJECT_NAME}
-)
-
-install(DIRECTORY include
-  DESTINATION include
-)
 
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
-  # the following line skips the linter which checks for copyrights
-  # comment the line when a copyright and license is added to all source files
-  set(ament_cmake_copyright_FOUND TRUE)
-  # the following line skips cpplint (only works in a git repo)
-  # comment the line when this package is in a git repo and when
-  # a copyright and license is added to all source files
-  set(ament_cmake_cpplint_FOUND TRUE)
+  # Formatting is enforced with clang-format (Google style, see .clang-format
+  # and the format job in .github/workflows/ci.yml). uncrustify's ROS style
+  # contradicts that style on almost every line, so it is not run.
+  list(APPEND AMENT_LINT_AUTO_EXCLUDE ament_cmake_uncrustify)
   ament_lint_auto_find_test_dependencies()
+
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_auto_add_gtest(test_laser_scan_merger test/test_laser_scan_merger.cpp)
 endif()
 
-ament_auto_package()
+# Installs the library, include/ and the share/ directories users need.
+# test/ is deliberately not installed: it holds the demo rosbag submodule.
+ament_auto_package(INSTALL_TO_SHARE config launch rviz)
